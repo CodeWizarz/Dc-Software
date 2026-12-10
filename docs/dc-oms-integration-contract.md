@@ -88,3 +88,44 @@ Response shape: `200 {"ok":true,"intent_id":"...","status":"DC_CREATED|AT_VENDOR
 
 ## Out of scope (note, do not build)
 DC cancel -> OMS, editing an intent after the DC exists, per-item weights to OMS, OAuth.
+
+## ADDENDUM: OMS Data Editor -> DC `data-editor-receipt` (admin fixes in OMS carry to the DC)
+
+When the OMS super admin, in the Data Editor, (a) places a work order beyond a vendor gate with a DC-linked trip still open, or
+(b) raises the quantity of a work order whose DC-linked trip is already closed and ticks "the extra pieces came back from the
+vendor", OMS queues this message in its outbox (`DcOutboundEvent`, type `data-editor-receipt`, same transaction as the OMS
+change; a DC outage never blocks or undoes the OMS change; it is resent like the other outbound events).
+
+`POST {DC}/api/integrations/oms/data-editor-receipt`  (header `x-oms-token`)
+
+```json
+{ "event_id": "uuid", "intent_id": "oms intent id", "dc_number": "DC-2026-000867", "wo_number": "WO-18154",
+  "counted_qty": 53, "applied_by": "Darshan BG", "reason": "text from the admin (3-500 chars)",
+  "source": "DATA_EDITOR_PLACE | DATA_EDITOR_QUANTITY", "applied_at": "ISO time" }
+```
+`counted_qty` is CUMULATIVE: the total counted back from the vendor on this DC (extra pieces included, at most 2 x pieces sent).
+
+DC Software applies it in one transaction, using the normal receipt steps and DcReceiptBatch rows (history says "applied from the
+OMS Data Editor by <name>", audit action `DC_RECEIPT_FROM_OMS_DATA_EDITOR`), and NEVER calls OMS back (no `returns` event):
+
+| DC status | result |
+|---|---|
+| DISPATCHED, AT_VENDOR, SECURITY_PARTIALLY_RETURNED | Security inward batch up to `counted_qty` -> SECURITY_RETURNED, then Store batch -> STORE_VERIFIED |
+| SECURITY_RETURNED, PARTIALLY_RECEIVED | Store batch for the missing part -> STORE_VERIFIED |
+| STORE_VERIFIED, same count | 200 `ALREADY_CONSISTENT`, nothing written |
+| STORE_VERIFIED, higher count, no Quality / approval / payment / close yet | one more batch per stage, stays STORE_VERIFIED |
+| DRAFT, PENDING_APPROVAL, APPROVED (not dispatched) | 409 "has not been dispatched yet" |
+| CANCELLED, REJECTED | 409 |
+| anything beyond Store (Quality, final approval, payment, closed ...), or Quality already started | 409 "beyond the Store step" |
+| `counted_qty` lower than already received, or more than 2 x sent | 409 |
+| not a material DC / no dispatched quantity | 409 |
+
+Wrong token 401, bad body 400, unknown DC 404, DC of another intent 409. Replaying an `event_id` answers 200 `{"duplicate":true}`.
+A 4xx is a refusal: OMS keeps status `REFUSED` with DC Software's reason, shows it to the admin (Data Editor, work order panel) and
+stops retrying; the admin can press "Send again" after fixing the DC. 5xx / unreachable stays `PENDING` and is retried.
+On success DC Software also sets Quality to "manual" (`omsMrbApplicable=false`) and records the OMS approval (OMS closes the
+dispatch itself, there is no MRB for these pieces), so the DC appears in the Quality queue as for any DC without an MRB.
+
+Reverse order: if the admin already closed the trip in OMS and Stores then count it in DC Software, DC's normal `returns` event
+reaches OMS for an intent that is already closed by the Data Editor. OMS answers 200 `{"ok":true,"already_received_in_oms":true}`,
+counts nothing again, and DC marks the event sent (no error loop).
